@@ -216,6 +216,9 @@ pub enum Failure {
     NeedsPairing,
     /// Turned down the transient pairing (an Apple TV for its home's people only).
     PairingRefused,
+    /// Paired, and turned down the stream it was asked to play, which isn't about pairing
+    /// at all (see `refusal`).
+    Refused,
     /// Didn't send its PTP clock, which AirPlay 2's audio is timed by.
     NoClock,
     /// Couldn't listen on the PTP ports (319 and 320) for that clock.
@@ -229,6 +232,7 @@ impl Failure {
             Self::Busy => tr!("airplay-busy"),
             Self::NeedsPairing => tr!("airplay-needs-pairing"),
             Self::PairingRefused => tr!("airplay-pairing-refused"),
+            Self::Refused => tr!("airplay-refused"),
             Self::NoClock => tr!("airplay-no-clock"),
             // Below 1024, so Linux keeps them for root (or a process with
             // CAP_NET_BIND_SERVICE). Elsewhere, something else has them.
@@ -251,6 +255,11 @@ impl std::error::Error for Failure {}
 pub fn describe(e: &anyhow::Error) -> String {
     // Through `.context(Failure::…)` too, which `chain()` holds wrapped.
     e.downcast_ref::<Failure>().map_or_else(|| tr!("airplay-failed").to_owned(), Failure::message)
+}
+
+/// Whether the speaker turned the pairing itself down, as opposed to anything after it.
+fn is_pairing_refused(e: &anyhow::Error) -> bool {
+    matches!(e.downcast_ref::<Failure>(), Some(Failure::PairingRefused))
 }
 
 /// A thread with a stop flag, which dropping it raises and then waits for the thread.
@@ -441,8 +450,7 @@ impl Rtsp {
         log::debug!("airplay: {method} {} → {} {:?}", uri.unwrap_or(""), res.status, res.headers);
         match res.status {
             200 => Ok(res),
-            401 | 403 | 470 if self.cipher.is_some() || method == "POST" => bail!(Failure::PairingRefused),
-            401 | 403 | 470 => bail!(Failure::NeedsPairing),
+            401 | 403 | 470 => bail!(refusal(uri, self.cipher.is_some())),
             453 => bail!(Failure::Busy),
             s => bail!("{method} failed ({s})"),
         }
@@ -484,6 +492,29 @@ impl Rtsp {
     }
 }
 
+/// What a 401, 403 or 470 from the speaker means. The pairing itself being turned down is
+/// its own thing; so is, once paired, the speaker turning down what came next: an AirPort
+/// Express refuses a session until its MFi exchange, which is no pairing at all.
+fn refusal(uri: Option<&str>, paired: bool) -> Failure {
+    match uri {
+        Some("/pair-setup") => Failure::PairingRefused,
+        _ if !paired => Failure::NeedsPairing,
+        _ => Failure::Refused,
+    }
+}
+
+/// MFi-SAP (`et` has 4): a fixed Curve25519 key and a flag for no encryption, its answer
+/// unused. Some speakers (an AirPort Express on 7.8 among them) turn down everything that
+/// comes before it, so it goes first.
+fn auth_setup(rtsp: &mut Rtsp) -> anyhow::Result<()> {
+    const KEY: [u8; 33] = [
+        0x01, 0x59, 0x02, 0xed, 0xe9, 0x0d, 0x4e, 0xf2, 0xbd, 0x4c, 0xb6, 0x8a, 0x63, 0x30, 0x03, 0x82, 0x07, 0xa9, 0x4d, 0xbd, 0x50, 0xd8, 0xaa, 0x46, 0x5b, 0x5d, 0x8c, 0x01, 0x2a,
+        0x0c, 0x7e, 0x1d, 0x4e,
+    ];
+    rtsp.request("POST", Some("/auth-setup"), &[], Some(("application/octet-stream", &KEY)))?;
+    Ok(())
+}
+
 /// A classic AirPlay (RAOP) session: ALAC over RTP, timed by NTP and sync packets.
 pub struct Classic {
     rtsp: Rtsp,
@@ -501,26 +532,42 @@ pub struct Classic {
 }
 
 impl Classic {
-    /// The handshake: blocks for as long as the speaker takes to answer (`TIMEOUT` at most
-    /// for each step).
+    /// The handshake, pairing first; a speaker that turns the pairing down gets it without,
+    /// which classic AirPlay still takes on some.
     fn connect(speaker: &Speaker) -> anyhow::Result<Self> {
+        match Self::handshake(speaker, true) {
+            Ok(session) => Ok(session),
+            Err(e) if speaker.pair && is_pairing_refused(&e) => {
+                log::info!("airplay: {:?} refused pairing; trying classic AirPlay without it", speaker.name);
+                Self::handshake(speaker, false).map_err(|again| {
+                    log::debug!("airplay: classic AirPlay without pairing failed too: {again:#}");
+                    e
+                })
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The handshake that connects: blocks for as long as the speaker takes to answer
+    /// (`TIMEOUT` at most for each step). Without `pair`, for a speaker that turned the
+    /// pairing down.
+    fn handshake(speaker: &Speaker, pair: bool) -> anyhow::Result<Self> {
         let sid = random() as u32;
         let mut rtsp = Rtsp::open(speaker, sid)?;
         let local = rtsp.tcp.local_addr()?.ip();
         let remote = speaker.addr.ip();
         // Paired first, so everything after is encrypted (and some speakers answer nothing else).
-        if speaker.pair {
+        if speaker.pair && pair {
             rtsp.pair()?;
         }
-        rtsp.request("OPTIONS", Some("*"), &[], None)?;
-        // MFi-SAP (`et` 4), as PipeWire does it: a fixed Curve25519 key, its answer unused.
-        if speaker.auth_setup && rtsp.cipher.is_none() {
-            const AUTH_SETUP: [u8; 33] = [
-                0x01, 0x59, 0x02, 0xed, 0xe9, 0x0d, 0x4e, 0xf2, 0xbd, 0x4c, 0xb6, 0x8a, 0x63, 0x30, 0x03, 0x82, 0x07, 0xa9, 0x4d, 0xbd, 0x50, 0xd8, 0xaa,
-                0x46, 0x5b, 0x5d, 0x8c, 0x01, 0x2a, 0x0c, 0x7e, 0x1d, 0x4e,
-            ];
-            rtsp.request("POST", Some("/auth-setup"), &[], Some(("application/octet-stream", &AUTH_SETUP)))?;
+        // Before OPTIONS and ANNOUNCE, which a speaker that wants the MFi exchange turns
+        // down otherwise. One that won't take it says so at the next step.
+        if speaker.auth_setup && rtsp.cipher.is_none()
+            && let Err(e) = auth_setup(&mut rtsp)
+        {
+            log::debug!("airplay: the MFi exchange was turned down: {e:#}");
         }
+        rtsp.request("OPTIONS", Some("*"), &[], None)?;
 
         let sdp = format!(
             "v=0\r\no=iTunes {sid} 0 IN IP4 {local}\r\ns=iTunes\r\nc=IN IP4 {remote}\r\nt=0 0\r\nm=audio 0 RTP/AVP 96\r\na=rtpmap:96 AppleLossless\r\na=fmtp:96 {FRAMES} 0 16 40 10 14 2 255 0 0 {RATE}\r\n"
@@ -689,7 +736,23 @@ impl Session {
         // AirPlay 2 speakers that play buffered audio take classic AirPlay's handshake too,
         // and then play nothing (Sonos): they get their own.
         if speaker.pair && speaker.buffered {
-            return Ok(Self::Buffered(ap2::Buffered::connect(speaker)?));
+            match ap2::Buffered::connect(speaker) {
+                Ok(buffered) => return Ok(Self::Buffered(buffered)),
+                // One that turns the pairing down and takes classic AirPlay unpaired: only
+                // where it advertises the MFi exchange, which is what classic AirPlay needs
+                // from it. Without that, classic AirPlay would just play nothing (Sonos).
+                Err(e) if speaker.auth_setup && is_pairing_refused(&e) => {
+                    log::info!("airplay: {:?} refused AirPlay 2 pairing; trying classic AirPlay without it", speaker.name);
+                    return match Classic::handshake(speaker, false) {
+                        Ok(classic) => Ok(Self::Classic(classic)),
+                        Err(again) => {
+                            log::debug!("airplay: classic AirPlay without pairing failed too: {again:#}");
+                            Err(e)
+                        }
+                    };
+                }
+                Err(e) => return Err(e),
+            }
         }
         Ok(Self::Classic(Classic::connect(speaker)?))
     }
@@ -991,51 +1054,59 @@ mod tests {
 
     /// A pretend speaker on this computer: answers the handshake as shairport-sync does,
     /// and hands back the methods it was asked and the audio packets it got.
-    fn fake_speaker() -> (Speaker, std::sync::mpsc::Receiver<String>, UdpSocket) {
+    fn fake_speaker(auth_setup: bool) -> (Speaker, std::sync::mpsc::Receiver<String>, UdpSocket) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let audio = UdpSocket::bind("127.0.0.1:0").unwrap();
         let audio_port = audio.local_addr().unwrap().port();
         let (tx, rx) = std::sync::mpsc::channel();
         let addr = listener.local_addr().unwrap();
         std::thread::spawn(move || {
-            let (mut tcp, _) = listener.accept().unwrap();
-            let mut buf = Vec::new();
-            let mut chunk = [0u8; 4096];
-            loop {
-                let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
-                    match tcp.read(&mut chunk) {
-                        Ok(0) | Err(_) => return,
-                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
-                    }
-                    continue;
-                };
-                let head = String::from_utf8_lossy(&buf[..end]).into_owned();
-                let len: usize = head.lines().find_map(|l| l.strip_prefix("Content-Length: ")).map_or(0, |v| v.parse().unwrap());
-                while buf.len() < end + 4 + len {
-                    let n = tcp.read(&mut chunk).unwrap();
-                    buf.extend_from_slice(&chunk[..n]);
-                }
-                buf.drain(..end + 4 + len);
-                let method = head.split_whitespace().next().unwrap().to_owned();
-                let cseq = head.lines().find_map(|l| l.strip_prefix("CSeq: ")).unwrap().to_owned();
-                let extra = match method.as_str() {
-                    "SETUP" => format!("Session: 1;timeout=60\r\nTransport: RTP/AVP/UDP;unicast;mode=record;server_port={audio_port};control_port={audio_port};timing_port=0\r\n"),
-                    _ => String::new(),
-                };
-                // Noted before answering, so the sender never sees an answer before it's noted.
-                let _ = tx.send(method.clone());
-                tcp.write_all(format!("RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nServer: AirTunes/366.0\r\n{extra}\r\n").as_bytes()).unwrap();
-                if method == "TEARDOWN" {
-                    return;
-                }
-            }
+            let (tcp, _) = listener.accept().unwrap();
+            serve_speaker(tcp, tx, audio_port);
         });
-        (Speaker { id: "test".into(), name: "Test".into(), addr, pair: false, buffered: false, auth_setup: false }, rx, audio)
+        (Speaker { id: "test".into(), name: "Test".into(), addr, pair: false, buffered: false, auth_setup }, rx, audio)
+    }
+
+    /// Answers the handshake on `tcp` as a speaker does, noting each request in `tx` before
+    /// answering it.
+    fn serve_speaker(mut tcp: std::net::TcpStream, tx: std::sync::mpsc::Sender<String>, audio_port: u16) {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                match tcp.read(&mut chunk) {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+                continue;
+            };
+            let head = String::from_utf8_lossy(&buf[..end]).into_owned();
+            let len: usize = head.lines().find_map(|l| l.strip_prefix("Content-Length: ")).map_or(0, |v| v.parse().unwrap());
+            while buf.len() < end + 4 + len {
+                let n = tcp.read(&mut chunk).unwrap();
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            buf.drain(..end + 4 + len);
+            let method = head.split_whitespace().next().unwrap().to_owned();
+            let uri = head.split_whitespace().nth(1).unwrap_or_default().to_owned();
+            let cseq = head.lines().find_map(|l| l.strip_prefix("CSeq: ")).unwrap().to_owned();
+            let extra = match method.as_str() {
+                "SETUP" => format!("Session: 1;timeout=60\r\nTransport: RTP/AVP/UDP;unicast;mode=record;server_port={audio_port};control_port={audio_port};timing_port=0\r\n"),
+                _ => String::new(),
+            };
+            // Noted before answering, so the sender never sees an answer before it's noted.
+            // A POST is noted with what it's for: the two it sends go to different paths.
+            let _ = tx.send(if method == "POST" { format!("{method} {uri}") } else { method.clone() });
+            tcp.write_all(format!("RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nServer: AirTunes/366.0\r\n{extra}\r\n").as_bytes()).unwrap();
+            if method == "TEARDOWN" {
+                return;
+            }
+        }
     }
 
     #[test]
     fn plays_on_a_speaker_and_lets_it_go() {
-        let (speaker, methods, audio) = fake_speaker();
+        let (speaker, methods, audio) = fake_speaker(false);
         let session = Session::connect(&speaker).unwrap();
         let said: Vec<String> = methods.try_iter().collect();
         assert_eq!(said, ["OPTIONS", "ANNOUNCE", "SETUP", "RECORD", "GET_PARAMETER"]);
@@ -1074,6 +1145,69 @@ mod tests {
         }
         drop(stream);
         assert_eq!(methods.recv_timeout(Duration::from_secs(2)).unwrap(), "TEARDOWN");
+    }
+
+    #[test]
+    fn a_speaker_that_wants_the_mfi_exchange_gets_it_before_anything_else() {
+        let (speaker, methods, _audio) = fake_speaker(true);
+        let session = Session::connect(&speaker).unwrap();
+        let said: Vec<String> = methods.try_iter().collect();
+        assert_eq!(said, ["POST /auth-setup", "OPTIONS", "ANNOUNCE", "SETUP", "RECORD", "GET_PARAMETER"]);
+        drop(session);
+    }
+
+    #[test]
+    fn a_refusal_says_which_kind_it_is() {
+        // The pairing itself turned down is the only refusal about pairing.
+        assert!(matches!(refusal(Some("/pair-setup"), false), Failure::PairingRefused));
+        assert!(matches!(refusal(Some("/pair-setup"), true), Failure::PairingRefused));
+        // Anything else, unpaired, is a speaker that wants a pairing.
+        assert!(matches!(refusal(None, false), Failure::NeedsPairing));
+        assert!(matches!(refusal(Some("/auth-setup"), false), Failure::NeedsPairing));
+        // Paired, and turning the stream down, is neither.
+        assert!(matches!(refusal(None, true), Failure::Refused));
+        assert!(matches!(refusal(Some("/auth-setup"), true), Failure::Refused));
+    }
+
+    /// A pretend buffered speaker that turns the pairing down, and then answers the classic
+    /// handshake, noting what it's asked there (nothing, if it's never asked).
+    fn pairing_refused(auth_setup: bool) -> (Speaker, std::sync::mpsc::Receiver<String>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let audio = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let audio_port = audio.local_addr().unwrap().port();
+        let (tx, methods) = std::sync::mpsc::channel();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut tcp, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = tcp.read(&mut buf).unwrap();
+            let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+            assert!(head.contains("/pair-setup"), "{head}");
+            let body = pair::tlv_encode(&[(pair::ERROR, &[2])]);
+            let _ = tcp.write_all(format!("RTSP/1.0 200 OK\r\nCSeq: 1\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n", body.len()).as_bytes());
+            let _ = tcp.write_all(&body);
+            let (tcp, _) = listener.accept().unwrap();
+            serve_speaker(tcp, tx, audio_port);
+        });
+        (Speaker { id: String::new(), name: "AirPort Express".into(), addr, pair: true, buffered: true, auth_setup }, methods)
+    }
+
+    #[test]
+    fn a_buffered_speaker_that_refuses_pairing_plays_over_classic_airplay() {
+        let (speaker, methods) = pairing_refused(true);
+        let session = Session::connect(&speaker).unwrap_or_else(|e| panic!("{e:#}"));
+        assert!(matches!(session, Session::Classic(_)));
+        let said: Vec<String> = methods.try_iter().collect();
+        assert_eq!(said, ["POST /auth-setup", "OPTIONS", "ANNOUNCE", "SETUP", "RECORD", "GET_PARAMETER"]);
+    }
+
+    #[test]
+    fn a_buffered_speaker_without_the_mfi_exchange_does_not_fall_back_to_classic() {
+        let (speaker, methods) = pairing_refused(false);
+        let e = Session::connect(&speaker).err().unwrap();
+        assert!(matches!(e.downcast_ref::<Failure>(), Some(Failure::PairingRefused)), "{e:#}");
+        // Nothing was asked of it after the pairing it turned down.
+        assert!(methods.try_iter().next().is_none());
     }
 
     #[test]

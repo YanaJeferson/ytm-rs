@@ -25,7 +25,7 @@ use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use crossbeam_channel::Receiver;
 use plist::{Dictionary, Value};
 
-use super::{Ctl, FRAMES, Failure, LATENCY, MAX_MESSAGE, RATE, Rtsp, Speaker, TIMEOUT, Worker, pair, random};
+use super::{Ctl, FRAMES, Failure, LATENCY, MAX_MESSAGE, RATE, Rtsp, Speaker, TIMEOUT, Worker, auth_setup, pair, random};
 
 /// How soon after an anchor its first frame plays: the rest of `LATENCY` is sent at once,
 /// so starting, seeking or playing again is heard in this long rather than in `LATENCY`.
@@ -69,7 +69,7 @@ impl Buffered {
         let key: [u8; 32] = shared.get(..32).and_then(|k| k.try_into().ok()).ok_or_else(|| anyhow!("pairing key too short"))?;
 
         // Asked before the session SETUP, which is refused without it.
-        rtsp.request("GET", Some("/info"), &[], None)?;
+        Self::greet(&mut rtsp, speaker)?;
         let session = Value::Dictionary(session_setup(local, &uuid(), random() as i64 & i64::MAX));
         let res = rtsp.request("SETUP", None, &[], Some((PLIST, &binary(&session)?)))?;
         let answer = parse(&res.body)?;
@@ -110,6 +110,19 @@ impl Buffered {
         let mut session = Self { rtsp, events, clock, data, key, stream_id, anchor: (0, 0.0), identity, volume };
         session.set_anchor(0)?;
         Ok(session)
+    }
+
+    /// What's asked before the session SETUP: `/info`, and then the MFi exchange for a
+    /// speaker that advertises it (an AirPort Express on 7.8 turns the session down
+    /// without it). Its answer goes unused.
+    fn greet(rtsp: &mut Rtsp, speaker: &Speaker) -> anyhow::Result<()> {
+        rtsp.request("GET", Some("/info"), &[], None)?;
+        if speaker.auth_setup
+            && let Err(e) = auth_setup(rtsp)
+        {
+            log::debug!("airplay: the MFi exchange was turned down: {e:#}");
+        }
+        Ok(())
     }
 
     /// Where the speaker is, on its clock: the RTP time it's playing.
@@ -653,5 +666,46 @@ mod tests {
         let session = session_setup("192.0.2.6".parse().unwrap(), &uuid(), 42);
         assert_eq!(session["timingProtocol"].as_string(), Some("PTP"));
         assert_eq!(uuid().len(), 36);
+    }
+
+    #[test]
+    fn a_speaker_that_wants_the_mfi_exchange_gets_it_before_its_session() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, methods) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut tcp, _) = listener.accept().unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                    match tcp.read(&mut chunk) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                    continue;
+                };
+                let head = String::from_utf8_lossy(&buf[..end]).into_owned();
+                let len: usize = head.lines().find_map(|l| l.strip_prefix("Content-Length: ")).map_or(0, |v| v.parse().unwrap());
+                while buf.len() < end + 4 + len {
+                    let n = tcp.read(&mut chunk).unwrap();
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                buf.drain(..end + 4 + len);
+                let mut words = head.split_whitespace();
+                let method = words.next().unwrap().to_owned();
+                let uri = words.next().unwrap_or_default().to_owned();
+                let cseq = head.lines().find_map(|l| l.strip_prefix("CSeq: ")).unwrap().to_owned();
+                let _ = tx.send(if matches!(method.as_str(), "GET" | "POST") { format!("{method} {uri}") } else { method.clone() });
+                tcp.write_all(format!("RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\n\r\n").as_bytes()).unwrap();
+            }
+        });
+        let speaker = Speaker { id: String::new(), name: "AirPort Express".into(), addr, pair: true, buffered: true, auth_setup: true };
+        let mut rtsp = Rtsp::open(&speaker, 1).unwrap();
+        Buffered::greet(&mut rtsp, &speaker).unwrap();
+        let said: Vec<String> = methods.try_iter().collect();
+        assert_eq!(said, ["GET /info", "POST /auth-setup"]);
     }
 }

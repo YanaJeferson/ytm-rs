@@ -14,6 +14,8 @@ airplay-unreachable = it couldn't be reached
 airplay-busy = it's busy playing from another device
 airplay-needs-pairing = it wants a password or a pairing, which aren't supported yet
 airplay-pairing-refused = it wouldn't pair (an Apple TV needs Settings › AirPlay and HomeKit › Allow Access set to anyone on the same network)
+# Paired, and still turned down what it was asked to play: not a pairing problem.
+airplay-refused = it turned the stream down
 airplay-no-clock = it didn't send its clock (a firewall may be blocking UDP ports 319 and 320)
 airplay-clock-ports = its clock comes on UDP ports 319 and 320, which another app is using (another AirPlay app, or a PTP service)
 # "sysctl …" and "CAP_NET_BIND_SERVICE" are a command and a Linux name: keep them as they are.
